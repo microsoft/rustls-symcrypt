@@ -2,9 +2,8 @@
 //!
 //! For further documentation please refer to `symcrypt::mlkem`.
 //!
-//! This module is not part of the public API. ML-KEM on its own is not offered as a TLS key
-//! exchange group by this provider; it exists as the post-quantum half of the hybrid groups in
-//! [`crate::hybrid`]. Standalone `MLKEM768` / `MLKEM1024` groups are deferred.
+//! The standalone groups can be explicitly selected for TLS 1.3. The same implementation
+//! supplies the post-quantum component of the hybrid groups.
 //!
 //! # Why this is not shaped like `ecdh`
 //!
@@ -33,10 +32,22 @@ pub(crate) struct MlKem {
     pub(crate) group: NamedGroup,
 }
 
-/// The post-quantum half of `X25519MLKEM768` and `SECP256R1MLKEM768`.
-pub(crate) static MLKEM768: &dyn SupportedKxGroup = &MlKem {
+/// Standalone ML-KEM-512 for TLS 1.3, without classical ECDH.
+pub static MLKEM512: &dyn SupportedKxGroup = &MlKem {
+    params: MlKemParams::MlKem512,
+    group: NamedGroup::MLKEM512,
+};
+
+/// Standalone ML-KEM-768 for TLS 1.3, without classical ECDH.
+pub static MLKEM768: &dyn SupportedKxGroup = &MlKem {
     params: MlKemParams::MlKem768,
     group: NamedGroup::MLKEM768,
+};
+
+/// Standalone ML-KEM-1024 for TLS 1.3, without classical ECDH.
+pub static MLKEM1024: &dyn SupportedKxGroup = &MlKem {
+    params: MlKemParams::MlKem1024,
+    group: NamedGroup::MLKEM1024,
 };
 
 impl SupportedKxGroup for MlKem {
@@ -90,14 +101,6 @@ impl SupportedKxGroup for MlKem {
     }
 
     fn fips(&self) -> bool {
-        // AUDITORS:
-        // aws-lc-rs reads "FIPS-pending" as approved, on the basis that some regulatory regimes
-        // (for example FedRAMP rev 5 SC-13) permit implementations in that state. We take the
-        // conservative reading instead and report false until SymCrypt's CMVP status for ML-KEM is
-        // confirmed.
-        //
-        // This costs nothing today: all key exchange groups in this provider report false, so
-        // `CryptoProvider::fips()` is already false and has been since the crate shipped.
         false
     }
 
@@ -121,9 +124,8 @@ impl ActiveKeyExchange for KeyExchange {
     /// `peer_pub_key` is the server's ML-KEM **ciphertext**, not a public key. Decapsulating it
     /// with the key held here yields the shared secret.
     ///
-    /// A tampered but correctly sized ciphertext does not fail here. FIPS 203 requires implicit
-    /// rejection, so decapsulation succeeds with a pseudo-random secret and the handshake fails
-    /// later at the transcript MAC. That is the intended behavior, not a missing check.
+    /// For an invalid ciphertext of the correct length, decapsulation returns a pseudorandom
+    /// secret rather than an error.
     fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
         let shared_secret = self.key.decapsulate(peer_pub_key).map_err(|e| match e {
             // A wrong-length ciphertext is the peer's mistake. Anything else is local (allocation,
@@ -183,19 +185,31 @@ mod test {
     }
 
     #[test]
-    fn test_mlkem768_rejects_malformed_client_share() {
-        let valid_len = MlKemParams::MlKem768.encapsulation_key_len();
-
-        for bad in [
-            vec![0u8; 0],
-            vec![0u8; valid_len - 1],
-            vec![0u8; valid_len + 1],
+    fn wrong_length_standalone_shares_are_peer_errors() {
+        for (group, params) in [
+            (MLKEM512, MlKemParams::MlKem512),
+            (MLKEM768, MlKemParams::MlKem768),
+            (MLKEM1024, MlKemParams::MlKem1024),
         ] {
-            assert_eq!(
-                MLKEM768.start_and_complete(&bad).err().unwrap(),
-                INVALID_KEY_SHARE,
-                "a malformed client share must be reported as peer misbehavior"
-            );
+            let ek = params.encapsulation_key_len();
+            let ct = params.ciphertext_len();
+            for length in [0, ek - 1, ek + 1] {
+                assert_eq!(
+                    group.start_and_complete(&vec![0; length]).err().unwrap(),
+                    INVALID_KEY_SHARE
+                );
+            }
+            for length in [0, ct - 1, ct + 1] {
+                assert_eq!(
+                    group
+                        .start()
+                        .unwrap()
+                        .complete(&vec![0; length])
+                        .err()
+                        .unwrap(),
+                    INVALID_KEY_SHARE
+                );
+            }
         }
     }
 
@@ -216,27 +230,11 @@ mod test {
     }
 
     #[test]
-    fn test_mlkem768_rejects_malformed_ciphertext() {
-        let valid_len = MlKemParams::MlKem768.ciphertext_len();
-
-        for bad in [
-            vec![0u8; 0],
-            vec![0u8; valid_len - 1],
-            vec![0u8; valid_len + 1],
-        ] {
-            let client = MLKEM768.start().unwrap();
-            assert_eq!(
-                client.complete(&bad).err().unwrap(),
-                INVALID_KEY_SHARE,
-                "a malformed server ciphertext must be reported as peer misbehavior"
-            );
+    fn standalone_groups_are_tls13_only() {
+        for group in [MLKEM512, MLKEM768, MLKEM1024] {
+            assert!(group.usable_for_version(ProtocolVersion::TLSv1_3));
+            assert!(!group.usable_for_version(ProtocolVersion::TLSv1_2));
+            assert!(group.ffdhe_group().is_none());
         }
-    }
-
-    #[test]
-    fn test_mlkem768_is_tls13_only() {
-        assert!(MLKEM768.usable_for_version(ProtocolVersion::TLSv1_3));
-        assert!(!MLKEM768.usable_for_version(ProtocolVersion::TLSv1_2));
-        assert!(MLKEM768.ffdhe_group().is_none());
     }
 }

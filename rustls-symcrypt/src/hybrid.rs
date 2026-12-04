@@ -4,12 +4,9 @@
 //! both key shares and both secrets. TLS then derives from the concatenation, so the connection is
 //! secure if *either* half is.
 //!
-//! The layout logic here mirrors `rustls::crypto::aws_lc_rs::pq::hybrid`, which is `pub(crate)`
-//! upstream and therefore cannot be reused by an out-of-tree provider. Keeping it byte-compatible
-//! matters: a provider that concatenates in a different order still handshakes with itself and
-//! fails only against real peers.
-use crate::ecdh::{SECP256R1, X25519};
-use crate::mlkem::MLKEM768;
+//! Each group has a fixed component order for both its shares and its secret.
+use crate::ecdh::{SECP256R1, SECP384R1, X25519};
+use crate::mlkem::{MLKEM1024, MLKEM768};
 use crate::INVALID_KEY_SHARE;
 use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup};
 use rustls::ffdhe_groups::FfdheGroup;
@@ -24,9 +21,10 @@ const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
 /// Length of an ML-KEM-768 encapsulation key, which is the client's post-quantum share.
 const MLKEM768_ENCAP_LEN: usize = 1184;
 
-/// This is the [X25519MLKEM768] key exchange, code point `0x11ec`.
-///
-/// [X25519MLKEM768]: <https://datatracker.ietf.org/doc/draft-ietf-tls-ecdhe-mlkem/>
+// Use the assigned TLS group ID until rustls exposes a named variant.
+const SECP384R1MLKEM1024_GROUP: NamedGroup = NamedGroup::Unknown(0x11ed);
+
+/// Hybrid key exchange using X25519 and ML-KEM-768.
 pub static X25519MLKEM768: &dyn SupportedKxGroup = &Hybrid {
     classical: X25519,
     post_quantum: MLKEM768,
@@ -39,9 +37,7 @@ pub static X25519MLKEM768: &dyn SupportedKxGroup = &Hybrid {
     },
 };
 
-/// This is the [SECP256R1MLKEM768] key exchange, code point `0x11eb`.
-///
-/// [SECP256R1MLKEM768]: <https://datatracker.ietf.org/doc/draft-ietf-tls-ecdhe-mlkem/>
+/// Hybrid key exchange using P-256 and ML-KEM-768.
 pub static SECP256R1MLKEM768: &dyn SupportedKxGroup = &Hybrid {
     classical: SECP256R1,
     post_quantum: MLKEM768,
@@ -50,10 +46,19 @@ pub static SECP256R1MLKEM768: &dyn SupportedKxGroup = &Hybrid {
         classical_share_len: SECP256R1_LEN,
         post_quantum_client_share_len: MLKEM768_ENCAP_LEN,
         post_quantum_server_share_len: MLKEM768_CIPHERTEXT_LEN,
-        // Not a copy-paste slip. SECP256R1MLKEM768 puts the classical element first while
-        // X25519MLKEM768 puts it second; the two drafts simply disagree. Getting this wrong
-        // produces silently wrong key material that only shows up as a decrypt failure against a
-        // real peer, which is why each group has its own layout test below.
+        post_quantum_first: false,
+    },
+};
+
+/// Hybrid key exchange using P-384 and ML-KEM-1024.
+pub static SECP384R1MLKEM1024: &dyn SupportedKxGroup = &Hybrid {
+    classical: SECP384R1,
+    post_quantum: MLKEM1024,
+    name: SECP384R1MLKEM1024_GROUP,
+    layout: Layout {
+        classical_share_len: 97,
+        post_quantum_client_share_len: 1568,
+        post_quantum_server_share_len: 1568,
         post_quantum_first: false,
     },
 };
@@ -79,7 +84,7 @@ impl SupportedKxGroup for Hybrid {
         Ok(Box::new(ActiveHybrid {
             classical,
             post_quantum,
-            name: self.name,
+            name: self.name(),
             layout: self.layout,
             combined_pub_key,
         }))
@@ -103,7 +108,7 @@ impl SupportedKxGroup for Hybrid {
         );
 
         Ok(CompletedKeyExchange {
-            group: self.name,
+            group: self.name(),
             pub_key: combined_pub_key,
             secret: SharedSecret::from(secret),
         })
@@ -114,18 +119,14 @@ impl SupportedKxGroup for Hybrid {
     }
 
     fn name(&self) -> NamedGroup {
-        self.name
+        match self.name {
+            // Return the same variant the wire decoder uses if a later rustls names the group.
+            NamedGroup::Unknown(id) => NamedGroup::from(id),
+            name => name,
+        }
     }
 
     fn fips(&self) -> bool {
-        // Per SP800-56C rev 2, a hybrid secret Z' = Z || T is approved on the strength of the
-        // element that appears *first*, which is exactly what `post_quantum_first` encodes. NIST
-        // plans to allow both orders (<https://csrc.nist.gov/pubs/sp/800/227/ipd>), but until then
-        // we follow the current text.
-        //
-        // Both arms return false today: the ML-KEM group reports false by decision (see
-        // `crate::mlkem`), and no classical group in this provider overrides the rustls default of
-        // false either.
         match self.layout.post_quantum_first {
             true => self.post_quantum.fips(),
             false => self.classical.fips(),
@@ -164,10 +165,7 @@ impl ActiveKeyExchange for ActiveHybrid {
 
     /// Lets the classical half be offered and selected on its own.
     ///
-    /// This is an optimization, not a correctness requirement: rustls states that "There is no
-    /// requirement [to implement this]. It only enables an optimization". Without it a
-    /// classical-only server sends a HelloRetryRequest and the handshake still completes, one round
-    /// trip slower. Implemented for parity with aws-lc-rs.
+    /// If the server selects this component, it can use the existing share without a HelloRetryRequest.
     fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
         Some((self.classical.group(), self.classical.pub_key()))
     }
@@ -207,7 +205,7 @@ struct Layout {
 
     /// Whether the post-quantum element comes first in shares and secrets.
     ///
-    /// True for `X25519MLKEM768`, false for `SECP256R1MLKEM768`.
+    /// True for the X25519 hybrid, false for the NIST-curve hybrids.
     post_quantum_first: bool,
 }
 
@@ -254,7 +252,11 @@ mod test {
     use symcrypt::mlkem::SHARED_SECRET_LEN;
 
     /// Drives a full client/server hybrid exchange through the same calls rustls makes.
-    fn round_trip(group: &'static dyn SupportedKxGroup, expected_classical: NamedGroup) {
+    fn round_trip(
+        group: &'static dyn SupportedKxGroup,
+        expected_classical: NamedGroup,
+        ecdh_len: usize,
+    ) {
         let client = group.start().unwrap();
         assert_eq!(client.group(), group.name());
 
@@ -278,23 +280,26 @@ mod test {
         );
         assert_eq!(
             client_secret.secret_bytes().len(),
-            SHARED_SECRET_LEN + 32,
+            SHARED_SECRET_LEN + ecdh_len,
             "the hybrid secret is the ML-KEM secret concatenated with the classical one"
         );
     }
 
     #[test]
     fn test_x25519_mlkem768_round_trip() {
-        round_trip(X25519MLKEM768, NamedGroup::X25519);
+        round_trip(X25519MLKEM768, NamedGroup::X25519, 32);
     }
 
     #[test]
     fn test_secp256r1_mlkem768_round_trip() {
-        round_trip(SECP256R1MLKEM768, NamedGroup::secp256r1);
+        round_trip(SECP256R1MLKEM768, NamedGroup::secp256r1, 32);
     }
 
-    /// The wire-format trap from the draft: the two groups order their components differently.
-    /// Asserting the concrete byte offsets is the only way to catch a copied layout.
+    #[test]
+    fn test_secp384r1_mlkem1024_round_trip() {
+        round_trip(SECP384R1MLKEM1024, NamedGroup::secp384r1, 48);
+    }
+
     #[test]
     fn test_share_layouts_differ_between_groups() {
         let x25519 = X25519MLKEM768.start().unwrap();
@@ -306,26 +311,27 @@ mod test {
             "X25519MLKEM768 puts the post-quantum share first"
         );
 
-        let p256 = SECP256R1MLKEM768.start().unwrap();
-        let (_, classical) = p256.hybrid_component().unwrap();
-        assert_eq!(p256.pub_key().len(), MLKEM768_ENCAP_LEN + SECP256R1_LEN);
-        assert_eq!(
-            &p256.pub_key()[..SECP256R1_LEN],
-            classical,
-            "SECP256R1MLKEM768 puts the classical share first"
-        );
-        assert_eq!(
-            p256.pub_key()[0],
-            0x04,
-            "the secp256r1 share keeps its uncompressed-point legacy byte"
-        );
+        for (group, point_len, kem_key_len) in [
+            (SECP256R1MLKEM768, SECP256R1_LEN, MLKEM768_ENCAP_LEN),
+            (SECP384R1MLKEM1024, 97, 1568),
+        ] {
+            let client = group.start().unwrap();
+            let (_, classical) = client.hybrid_component().unwrap();
+            assert_eq!(client.pub_key().len(), point_len + kem_key_len);
+            assert_eq!(&client.pub_key()[..point_len], classical);
+            assert_eq!(client.pub_key()[0], 0x04);
+        }
     }
 
     /// The server may select only the classical component, in which case the client must complete
     /// through `complete_hybrid_component` rather than `complete`.
     #[test]
     fn test_server_chooses_classical_component() {
-        for (group, classical) in [(X25519MLKEM768, X25519), (SECP256R1MLKEM768, SECP256R1)] {
+        for (group, classical) in [
+            (X25519MLKEM768, X25519),
+            (SECP256R1MLKEM768, SECP256R1),
+            (SECP384R1MLKEM1024, SECP384R1),
+        ] {
             let client = group.start().unwrap();
             let (offered_group, offered_share) = client.hybrid_component().unwrap();
             assert_eq!(offered_group, classical.name());
@@ -344,7 +350,7 @@ mod test {
 
     #[test]
     fn test_malformed_client_share_is_peer_misbehavior() {
-        for group in [X25519MLKEM768, SECP256R1MLKEM768] {
+        for group in [X25519MLKEM768, SECP256R1MLKEM768, SECP384R1MLKEM1024] {
             let valid_len = group.start().unwrap().pub_key().len();
 
             for bad in [
@@ -361,10 +367,45 @@ mod test {
     }
 
     #[test]
+    fn test_invalid_p256_component_is_peer_misbehavior() {
+        for prefix in [0x02, 0x04] {
+            let client = SECP256R1MLKEM768.start().unwrap();
+            let mut offer = client.pub_key().to_vec();
+            let mut reply = SECP256R1MLKEM768
+                .start_and_complete(&offer)
+                .unwrap()
+                .pub_key;
+            // Exercise both the TLS point-prefix check and native rejection of the point (0, 0).
+            for share in [&mut offer, &mut reply] {
+                share[..SECP256R1_LEN].fill(0);
+                share[0] = prefix;
+            }
+            assert_eq!(
+                SECP256R1MLKEM768.start_and_complete(&offer).err().unwrap(),
+                INVALID_KEY_SHARE
+            );
+            assert_eq!(client.complete(&reply).err().unwrap(), INVALID_KEY_SHARE);
+        }
+    }
+
+    #[test]
+    fn test_all_zero_x25519_component_is_peer_misbehavior() {
+        let client = X25519MLKEM768.start().unwrap();
+        let mut offer = client.pub_key().to_vec();
+        let mut reply = X25519MLKEM768.start_and_complete(&offer).unwrap().pub_key;
+
+        offer[MLKEM768_ENCAP_LEN..].fill(0);
+        reply[MLKEM768_CIPHERTEXT_LEN..].fill(0);
+        assert_eq!(
+            X25519MLKEM768.start_and_complete(&offer).err().unwrap(),
+            INVALID_KEY_SHARE
+        );
+        assert_eq!(client.complete(&reply).err().unwrap(), INVALID_KEY_SHARE);
+    }
+
+    #[test]
     fn test_malformed_server_share_is_peer_misbehavior() {
-        for group in [X25519MLKEM768, SECP256R1MLKEM768] {
-            // The server's share is a ciphertext plus a classical share, which is shorter than the
-            // client's share, so lengths cannot be reused between directions.
+        for group in [X25519MLKEM768, SECP256R1MLKEM768, SECP384R1MLKEM1024] {
             let client = group.start().unwrap();
             let valid_len = group
                 .start_and_complete(client.pub_key())
@@ -385,7 +426,7 @@ mod test {
 
     #[test]
     fn test_hybrid_groups_are_tls13_only() {
-        for group in [X25519MLKEM768, SECP256R1MLKEM768] {
+        for group in [X25519MLKEM768, SECP256R1MLKEM768, SECP384R1MLKEM1024] {
             assert!(group.usable_for_version(ProtocolVersion::TLSv1_3));
             assert!(!group.usable_for_version(ProtocolVersion::TLSv1_2));
             assert!(group.ffdhe_group().is_none());
@@ -398,5 +439,6 @@ mod test {
         // peer that never offers PQ.
         assert_eq!(u16::from(X25519MLKEM768.name()), 0x11ec);
         assert_eq!(u16::from(SECP256R1MLKEM768.name()), 0x11eb);
+        assert_eq!(SECP384R1MLKEM1024.name(), NamedGroup::from(0x11ed));
     }
 }

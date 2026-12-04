@@ -13,7 +13,7 @@ readme = "README.md"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-rustls = { version = "0.23.37", default-features = false, features = ["tls12", "std", "custom-provider"]}
+rustls = { version = "0.23.48", default-features = false, features = ["tls12", "std", "custom-provider"]}
 # TEMPORARY: pin merged rust-symcrypt main until symcrypt 0.6.0 is published.
 symcrypt = { version = "0.6.0", git = "https://github.com/microsoft/rust-symcrypt", rev = "7143e4c3bfe4e305b2518681c7752ae3d7b7ddbb" }
 
@@ -22,14 +22,16 @@ pkcs1 = { version = "0.7.5", features = ["alloc"], default-features = false }
 pkcs8 = "0.10"
 sec1 = "0.8.0"
 der = "0.8.0"
+const-oid = { version = "0.9", features = ["db"] }
 
 [features]
-default = []
+default = ["x25519"]
 x25519 = []
-pq = ["x25519"]
 chacha = []
 
 [dev-dependencies]
+# Enables the independent peer used by the mixed-provider handshake tests.
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs"] }
 rustls-pemfile = "2"
 webpki-roots = "1.0.6"
 once_cell = "1.21.4"

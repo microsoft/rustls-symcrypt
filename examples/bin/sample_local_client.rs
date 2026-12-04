@@ -1,5 +1,6 @@
 use rustls_symcrypt::{
     custom_symcrypt_provider, SECP256R1, TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384,
+    X25519MLKEM768,
 };
 
 use std::fs::File;
@@ -40,7 +41,7 @@ fn main() {
     root_store.add_parsable_certificates(certs);
 
     let cipher_suites = vec![TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384];
-    let kx_group = vec![SECP256R1];
+    let kx_group = vec![X25519MLKEM768, SECP256R1];
 
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(custom_symcrypt_provider(
         Some(cipher_suites),
@@ -74,6 +75,10 @@ fn main() {
     .unwrap();
 
     let ciphersuite = tls.conn.negotiated_cipher_suite().unwrap();
+    eprintln!(
+        "Negotiated key exchange: {:?}",
+        tls.conn.negotiated_key_exchange_group().unwrap().name()
+    );
     writeln!(
         &mut std::io::stderr(),
         "Current ciphersuite: {:?}",

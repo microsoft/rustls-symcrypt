@@ -2,7 +2,6 @@
 use rustls::crypto::{CryptoProvider, GetRandomFailed, SecureRandom, SupportedKxGroup};
 
 use rustls::SupportedCipherSuite;
-#[cfg(feature = "pq")]
 use rustls::{Error, PeerMisbehaved};
 use std::sync::{Arc, OnceLock};
 use symcrypt::symcrypt_random;
@@ -11,9 +10,7 @@ mod cipher_suites;
 mod ecdh;
 mod hash;
 mod hmac;
-#[cfg(feature = "pq")]
 mod hybrid;
-#[cfg(feature = "pq")]
 mod mlkem;
 mod signer;
 mod tls12;
@@ -21,7 +18,6 @@ mod tls13;
 mod verify;
 use crate::verify::SUPPORTED_SIG_ALGS;
 
-#[cfg(feature = "pq")]
 const INVALID_KEY_SHARE: Error = Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare);
 
 /// Exporting default cipher suites for TLS 1.3
@@ -40,16 +36,26 @@ pub use cipher_suites::{
     TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
 };
 
-/// Exporting default key exchange groups
-pub use ecdh::{SECP256R1, SECP384R1};
+pub use ecdh::{SECP256R1, SECP384R1, SECP521R1};
 
 /// Exporting X25519 key exchange group
 #[cfg(feature = "x25519")]
 pub use ecdh::X25519;
 
-/// Exporting opt-in hybrid post-quantum key exchange groups.
-#[cfg(feature = "pq")]
-pub use hybrid::{SECP256R1MLKEM768, X25519MLKEM768};
+pub use hybrid::{SECP256R1MLKEM768, SECP384R1MLKEM1024, X25519MLKEM768};
+pub use mlkem::{MLKEM1024, MLKEM512, MLKEM768};
+
+/// Default key exchange groups in client preference order, with TLS 1.3 hybrids first.
+pub static DEFAULT_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    SECP384R1MLKEM1024,
+    X25519MLKEM768,
+    #[cfg(feature = "x25519")]
+    X25519,
+    MLKEM1024,
+    SECP384R1,
+    SECP256R1,
+    SECP521R1,
+];
 
 /// `default_symcrypt_provider` returns a `CryptoProvider` using the default `SymCrypt` configuration and cipher suites.
 /// To see the default cipher suites, please take a look at [`DEFAULT_CIPHER_SUITES`].
@@ -77,7 +83,7 @@ pub use hybrid::{SECP256R1MLKEM768, X25519MLKEM768};
 pub fn default_symcrypt_provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: DEFAULT_CIPHER_SUITES.to_vec(),
-        kx_groups: ecdh::ALL_KX_GROUPS.to_vec(),
+        kx_groups: DEFAULT_KX_GROUPS.to_vec(),
         signature_verification_algorithms: SUPPORTED_SIG_ALGS,
         secure_random: &SymCrypt,
         key_provider: &signer::SymCryptProvider,
@@ -126,10 +132,9 @@ pub fn default_symcrypt_provider_arc() -> Arc<CryptoProvider> {
 /// and should be placed in preference order, where the first element has highest priority.
 /// If `None` or an empty `Vec<>` is provided the [`DEFAULT_CIPHER_SUITES`] will be used instead.
 ///
-/// `provided_kx_group` takes in an optional `Vec<>` of `SupportedKxGroup`
-/// The supplied arguments for `provided_kx_group` will be used when when negotiating the TLS key exchange;
-/// and should be placed in preference order, where the first element has highest priority.
-/// If `None` or an empty `Vec<>` is provided the default will be used instead.
+/// `provided_kx_group` lists the allowed key exchange groups in client preference order.
+/// In TLS 1.3, a rustls server selects the first group in the client's list that it supports.
+/// If `None` or an empty `Vec<>` is provided, [`DEFAULT_KX_GROUPS`] is used instead.
 ///
 /// This call cannot fail.
 ///
@@ -168,7 +173,7 @@ pub fn custom_symcrypt_provider(
 
     let kx_group = match provided_kx_group {
         Some(groups) if !groups.is_empty() => groups, // Use provided non-empty groups
-        _ => ecdh::ALL_KX_GROUPS.to_vec(),            // Use default groups if None or empty
+        _ => DEFAULT_KX_GROUPS.to_vec(),              // Use default groups if None or empty
     };
 
     CryptoProvider {

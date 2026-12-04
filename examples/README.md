@@ -32,7 +32,7 @@ To spin up a simple openssl server please use the following from the `bin/certs`
 
 ## 4. Sample Server (`sample_server`)
 
-This example shows how to set up a server application that listens on `localhost:4444` for incoming TLS connections. This program requires the usage of an end cert and it's key which have been provided and is named `localhost.crt` and `localhost.pem` respectively. To get a client to connect to your server, you can either start `sample_local_client` in a separate terminal window, or you can start a simple openssl client in a separate terminal window.
+Run `sample_server` to listen on port 4444 with the supplied `localhost.pem` certificate and `localhost.key` private key. From a separate terminal, connect with `sample_local_client` or the OpenSSL command below.
 
 To spin up a simple openssl client please use the following from the `bin/certs` folder:
 

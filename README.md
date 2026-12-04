@@ -14,22 +14,17 @@ This crate provides integration for using [rust-symcrypt](https://github.com/mic
 
 ## Dependencies
 
-This crate depends on the [symcrypt](https://github.com/microsoft/rust-symcrypt) crate and requires you have the necessary `symcrypt` binaries for your architecture.
+This provider requires native SymCrypt **103.8.0 or newer** (`symcrypt.dll` on Windows).
 Refer to the [rust-symcrypt Quick Start Guide](https://github.com/microsoft/rust-symcrypt/tree/main/rust-symcrypt#quick-start-guide) to download the required binaries.
 
 ## Usage
 
-Add `rustls-symcrypt` to your `Cargo.toml`:
-**Note:** Optional cipher suites and key exchanges are enabled through Cargo features.
-
 ```toml
 [dependencies]
-rustls = { version = "0.23.0", features = ["tls12", "std", "custom-provider"], default-features = false }
-rustls_symcrypt = "0.3.0"
+rustls = { version = "0.23.48", features = ["tls12", "std", "custom-provider"], default-features = false }
+rustls-symcrypt = "0.3.0"
 # To enable the chacha feature:
-# rustls_symcrypt = {version = "0.3.0", features = ["chacha"]}
-# To enable the post-quantum hybrid groups:
-# rustls_symcrypt = {version = "0.3.0", features = ["pq"]}
+# rustls-symcrypt = {version = "0.3.0", features = ["chacha"]}
 ```
 
 ## Supported Ciphers
@@ -59,37 +54,31 @@ TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 // Enabled with the `chacha` feature
 
 ## Supported Key Exchanges
 
-Default key exchanges are listed below in preference order.
+The default provider prefers hybrid key exchange for TLS 1.3 but also allows non-hybrid groups.
+Clients offer these groups in preference order; a rustls server selects the first group in the client's list that it supports:
 
 ```ignore
+SECP384R1MLKEM1024
+X25519MLKEM768
+X25519
+MLKEM1024
 SECP384R1
 SECP256R1
-X25519 // Enabled with the `x25519` feature
+SECP521R1
 ```
 
-**Note:** `X25519` is disabled by default. Enable the `x25519` feature to use it.
-
-### Post-quantum key exchange
-
-The opt-in `pq` feature enables `X25519MLKEM768` and `SECP256R1MLKEM768`. It also enables the
-existing `x25519` feature required by `X25519MLKEM768`. Neither hybrid group is added to the default
-provider configuration.
-
-Select a hybrid group explicitly with `custom_symcrypt_provider()`. Keep the classical groups in
-the list so peers that do not support post-quantum key exchange can still negotiate:
+Disabling default features removes only standalone `X25519` from this list. Both hybrids remain enabled and keep their order.
+`SECP256R1MLKEM768`, `MLKEM512`, and `MLKEM768` are also available.
+Use `custom_symcrypt_provider()` to change the order or restrict the allowed groups. For example, to use hybrids only:
 
 ```rust,ignore
-use rustls_symcrypt::{
-    custom_symcrypt_provider, SECP256R1, SECP384R1, X25519, X25519MLKEM768,
-};
+use rustls_symcrypt::{custom_symcrypt_provider, SECP384R1MLKEM1024, X25519MLKEM768};
 
 let provider = custom_symcrypt_provider(
     None,
-    Some(vec![X25519MLKEM768, SECP384R1, SECP256R1, X25519]),
+    Some(vec![SECP384R1MLKEM1024, X25519MLKEM768]),
 );
 ```
-
-Both hybrid groups are TLS 1.3 only and report `false` from `SupportedKxGroup::fips()`.
 
 ## Example Code
 

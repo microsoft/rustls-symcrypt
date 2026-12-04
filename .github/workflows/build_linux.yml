@@ -9,7 +9,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  FEATURES_TO_TEST: chacha,pq
 
 jobs:
   build:
@@ -64,11 +63,17 @@ jobs:
     - name: Release build
       run: cargo build --release --locked --verbose --target ${{ matrix.target }}
 
-    - name: Test default and X25519 feature sets
+    - name: Test key exchange feature combinations
       if: matrix.run-tests
       run: |
-        cargo test -p rustls-symcrypt --no-default-features --locked --target ${{ matrix.target }} --lib
-        cargo test -p rustls-symcrypt --no-default-features --features x25519 --locked --target ${{ matrix.target }} --lib
+        cargo test -p rustls-symcrypt --no-default-features --locked --target ${{ matrix.target }} --test pq_test
+        cargo test -p rustls-symcrypt --locked --target ${{ matrix.target }} --test pq_test
+
+    - name: Check provider on its minimum Rust version
+      if: matrix.target == 'x86_64-unknown-linux-gnu'
+      run: |
+        rustup toolchain install 1.85.0 --profile minimal
+        cargo +1.85.0 check -p rustls-symcrypt --all-features --locked --lib
 
     # TODO: re-enable when static linking is ready.
     # - name: Run tests (Debug, dynamic)
@@ -79,10 +84,10 @@ jobs:
     #   if: matrix.run-tests
     #   run: cargo test --release --locked --verbose --all-features --target ${{ matrix.target }}
 
-    - name: Run deterministic tests (Debug, static)
+    - name: Test all features, including OpenSSL and hybrid interop (debug)
       if: matrix.run-tests
-      run: cargo test -p rustls-symcrypt --features ${{ env.FEATURES_TO_TEST }} --locked --target ${{ matrix.target }} --lib --test pq_test
+      run: cargo test -p rustls-symcrypt --all-features --locked --target ${{ matrix.target }}
 
-    - name: Run deterministic tests (Release, static)
+    - name: Test all features, including OpenSSL and hybrid interop (release)
       if: matrix.run-tests
-      run: cargo test -p rustls-symcrypt --release --features ${{ env.FEATURES_TO_TEST }} --locked --target ${{ matrix.target }} --lib --test pq_test
+      run: cargo test -p rustls-symcrypt --release --all-features --locked --target ${{ matrix.target }}

@@ -1,21 +1,10 @@
-//! Post-quantum hybrid key exchange integration tests.
-#![cfg(feature = "pq")]
-//!
-//! These drive a real rustls client and server against each other entirely in memory, so unlike
-//! `full_test.rs` they need no `openssl s_server` and no network. Both peers use the SymCrypt
-//! provider, which proves the two halves of each hybrid group agree with each other but not that
-//! they match the wire format of an independent implementation.
-//!
-//! Wire-format interop against an aws-lc-rs-backed peer is the real proof of correctness for the
-//! layouts in `hybrid.rs`, and it is deliberately not attempted here: pulling aws-lc-rs into
-//! dev-dependencies means a second crypto backend, a C toolchain, and a NASM dependency in CI. The
-//! byte-offset assertions in `hybrid.rs` guard the layout instead.
+//! In-memory TLS negotiation with matching and mixed crypto providers.
 
 use std::fs::File;
 use std::io::{BufReader, Cursor};
 use std::sync::Arc;
 
-use rustls::crypto::SupportedKxGroup;
+use rustls::crypto::{aws_lc_rs, CryptoProvider};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{
@@ -24,8 +13,8 @@ use rustls::{
 };
 
 use rustls_symcrypt::{
-    custom_symcrypt_provider, default_symcrypt_provider, SECP256R1, SECP256R1MLKEM768, SECP384R1,
-    X25519, X25519MLKEM768,
+    custom_symcrypt_provider, default_symcrypt_provider, MLKEM1024, MLKEM512, MLKEM768, SECP256R1,
+    SECP256R1MLKEM768, SECP384R1, SECP384R1MLKEM1024, SECP521R1, X25519MLKEM768,
 };
 
 const SERVER_NAME: &str = "localhost";
@@ -38,7 +27,7 @@ fn cert_path(file: &str) -> std::path::PathBuf {
     path
 }
 
-fn server_config(kx_groups: Vec<&'static dyn SupportedKxGroup>) -> ServerConfig {
+fn server_config(provider: CryptoProvider) -> ServerConfig {
     let certs = rustls_pemfile::certs(&mut BufReader::new(
         File::open(cert_path("localhost.pem")).unwrap(),
     ))
@@ -46,7 +35,7 @@ fn server_config(kx_groups: Vec<&'static dyn SupportedKxGroup>) -> ServerConfig 
     .unwrap();
     let key = PrivateKeyDer::from_pem_file(cert_path("localhost.key")).unwrap();
 
-    ServerConfig::builder_with_provider(Arc::new(custom_symcrypt_provider(None, Some(kx_groups))))
+    ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -54,7 +43,7 @@ fn server_config(kx_groups: Vec<&'static dyn SupportedKxGroup>) -> ServerConfig 
         .unwrap()
 }
 
-fn client_config(kx_groups: Vec<&'static dyn SupportedKxGroup>) -> ClientConfig {
+fn client_config(provider: CryptoProvider) -> ClientConfig {
     let mut root_store = RootCertStore::empty();
     root_store.add_parsable_certificates(
         CertificateDer::pem_file_iter(cert_path("RootCA.pem"))
@@ -62,7 +51,7 @@ fn client_config(kx_groups: Vec<&'static dyn SupportedKxGroup>) -> ClientConfig 
             .map(|cert| cert.unwrap()),
     );
 
-    ClientConfig::builder_with_provider(Arc::new(custom_symcrypt_provider(None, Some(kx_groups))))
+    ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(root_store)
@@ -88,18 +77,19 @@ fn transfer(from: &mut Connection, to: &mut Connection) -> Result<(), rustls::Er
 
 /// Runs a complete handshake in memory and returns both sides for inspection.
 fn try_handshake(
-    client_groups: Vec<&'static dyn SupportedKxGroup>,
-    server_groups: Vec<&'static dyn SupportedKxGroup>,
+    client_provider: CryptoProvider,
+    server_provider: CryptoProvider,
 ) -> Result<(Connection, Connection), rustls::Error> {
     let mut client = Connection::Client(
         ClientConnection::new(
-            Arc::new(client_config(client_groups)),
+            Arc::new(client_config(client_provider)),
             SERVER_NAME.try_into().unwrap(),
         )
         .unwrap(),
     );
-    let mut server =
-        Connection::Server(ServerConnection::new(Arc::new(server_config(server_groups))).unwrap());
+    let mut server = Connection::Server(
+        ServerConnection::new(Arc::new(server_config(server_provider))).unwrap(),
+    );
 
     // Bounded so a stalled handshake fails the test instead of hanging CI.
     for _ in 0..16 {
@@ -113,80 +103,201 @@ fn try_handshake(
     panic!("handshake did not complete within the flight budget");
 }
 
-fn handshake(
-    client_groups: Vec<&'static dyn SupportedKxGroup>,
-    server_groups: Vec<&'static dyn SupportedKxGroup>,
-) -> (Connection, Connection) {
-    try_handshake(client_groups, server_groups).unwrap()
-}
-
-#[test]
-fn test_x25519_mlkem768_handshake() {
-    let (client, server) = handshake(vec![X25519MLKEM768], vec![X25519MLKEM768]);
-
-    for conn in [&client, &server] {
-        assert_eq!(
-            conn.negotiated_key_exchange_group().map(|g| g.name()),
-            Some(NamedGroup::X25519MLKEM768)
-        );
-    }
-    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
-}
-
-#[test]
-fn test_secp256r1_mlkem768_handshake() {
-    let (client, server) = handshake(vec![SECP256R1MLKEM768], vec![SECP256R1MLKEM768]);
-
-    for conn in [&client, &server] {
-        assert_eq!(
-            conn.negotiated_key_exchange_group().map(|g| g.name()),
-            Some(NamedGroup::secp256r1MLKEM768)
-        );
-    }
-    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
-}
-
-#[test]
-fn test_default_provider_does_not_enable_post_quantum() {
-    let groups = default_symcrypt_provider()
-        .kx_groups
+fn with_groups(provider: &CryptoProvider, groups: &[NamedGroup]) -> CryptoProvider {
+    let kx_groups = groups
         .iter()
-        .map(|group| group.name())
-        .collect::<Vec<_>>();
+        .map(|name| {
+            *provider
+                .kx_groups
+                .iter()
+                .find(|group| group.name() == *name)
+                .unwrap()
+        })
+        .collect();
+    CryptoProvider {
+        kx_groups,
+        ..provider.clone()
+    }
+}
 
-    assert_eq!(
-        groups,
-        [
-            NamedGroup::secp384r1,
-            NamedGroup::secp256r1,
-            NamedGroup::X25519,
-        ]
+fn check_handshake(
+    offered: &[NamedGroup],
+    accepted: &[NamedGroup],
+    group: NamedGroup,
+    kind: HandshakeKind,
+) {
+    let symcrypt = custom_symcrypt_provider(
+        None,
+        Some(vec![
+            X25519MLKEM768,
+            SECP256R1MLKEM768,
+            #[cfg(feature = "x25519")]
+            rustls_symcrypt::X25519,
+            SECP256R1,
+            SECP384R1,
+            MLKEM768,
+            MLKEM1024,
+        ]),
     );
+    let aws = CryptoProvider {
+        kx_groups: aws_lc_rs::ALL_KX_GROUPS.to_vec(),
+        ..aws_lc_rs::default_provider()
+    };
+    for (peers, client, server) in [
+        ("SymCrypt to SymCrypt", &symcrypt, &symcrypt),
+        ("SymCrypt to aws-lc-rs", &symcrypt, &aws),
+        ("aws-lc-rs to SymCrypt", &aws, &symcrypt),
+    ] {
+        let (client, server) =
+            try_handshake(with_groups(client, offered), with_groups(server, accepted))
+                .unwrap_or_else(|err| panic!("{peers}: {offered:?} to {accepted:?}: {err}"));
+        for conn in [&client, &server] {
+            assert_eq!(
+                conn.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3),
+                "{peers}"
+            );
+            assert_eq!(
+                conn.negotiated_key_exchange_group().map(|g| g.name()),
+                Some(group),
+                "{peers}"
+            );
+            assert_eq!(conn.handshake_kind(), Some(kind), "{peers}");
+        }
+    }
+}
+
+#[test]
+fn test_hybrid_handshakes() {
+    for group in [NamedGroup::X25519MLKEM768, NamedGroup::secp256r1MLKEM768] {
+        check_handshake(&[group], &[group], group, HandshakeKind::Full);
+    }
+}
+
+#[test]
+fn standalone_interop() {
+    for group in [NamedGroup::MLKEM768, NamedGroup::MLKEM1024] {
+        check_handshake(&[group], &[group], group, HandshakeKind::Full);
+    }
+}
+
+#[test]
+fn groups_without_an_aws_lc_peer() {
+    for (group, name) in [
+        (SECP384R1MLKEM1024, SECP384R1MLKEM1024.name()),
+        (MLKEM512, NamedGroup::MLKEM512),
+        (SECP521R1, NamedGroup::secp521r1),
+    ] {
+        let provider = custom_symcrypt_provider(None, Some(vec![group]));
+        let (client, server) = try_handshake(provider.clone(), provider).unwrap();
+        for conn in [client, server] {
+            assert_eq!(
+                conn.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
+            assert_eq!(conn.negotiated_key_exchange_group().unwrap().name(), name);
+        }
+    }
+}
+
+#[test]
+fn p384_hybrid_retry_and_classical_fallback() {
+    let p384 = NamedGroup::secp384r1;
+    let hybrid = SECP384R1MLKEM1024.name();
+    let provider = custom_symcrypt_provider(None, Some(vec![SECP384R1MLKEM1024, SECP384R1]));
+    for (offered, selected, kind) in [
+        (
+            [p384, hybrid],
+            hybrid,
+            HandshakeKind::FullWithHelloRetryRequest,
+        ),
+        ([hybrid, p384], p384, HandshakeKind::Full),
+    ] {
+        let (client, server) = try_handshake(
+            with_groups(&provider, &offered),
+            with_groups(&provider, &[selected]),
+        )
+        .unwrap();
+        for conn in [client, server] {
+            assert_eq!(
+                conn.negotiated_key_exchange_group().unwrap().name(),
+                selected
+            );
+            assert_eq!(conn.handshake_kind(), Some(kind));
+        }
+    }
+}
+
+#[test]
+fn default_group_order_and_handshake() {
+    let expected = [
+        SECP384R1MLKEM1024.name(),
+        NamedGroup::X25519MLKEM768,
+        #[cfg(feature = "x25519")]
+        NamedGroup::X25519,
+        NamedGroup::MLKEM1024,
+        NamedGroup::secp384r1,
+        NamedGroup::secp256r1,
+        NamedGroup::secp521r1,
+    ];
+    let provider = default_symcrypt_provider();
+    assert_eq!(
+        provider
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let (client, _) = try_handshake(provider, custom_symcrypt_provider(None, None)).unwrap();
+    assert_eq!(
+        client.negotiated_key_exchange_group().unwrap().name(),
+        expected[0]
+    );
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+}
+
+#[test]
+fn default_client_reuses_p384_and_retries_for_x25519_groups() {
+    let server = aws_lc_rs::default_provider();
+    for (selected, kind) in [
+        (NamedGroup::secp384r1, HandshakeKind::Full),
+        (
+            NamedGroup::X25519MLKEM768,
+            HandshakeKind::FullWithHelloRetryRequest,
+        ),
+        #[cfg(feature = "x25519")]
+        (NamedGroup::X25519, HandshakeKind::FullWithHelloRetryRequest),
+    ] {
+        let (client, _) = try_handshake(
+            default_symcrypt_provider(),
+            with_groups(&server, &[selected]),
+        )
+        .unwrap();
+        assert_eq!(
+            client.negotiated_key_exchange_group().unwrap().name(),
+            selected
+        );
+        assert_eq!(client.handshake_kind(), Some(kind));
+    }
 }
 
 /// A server that only knows the classical half must be able to select it out of the client's
 /// hybrid share, with no extra round trip. This is what `hybrid_component` buys.
 ///
-/// rustls only sends the separate classical share when the classical group also appears in the
-/// client's own `kx_groups`, after the hybrid.
+/// The client must also enable the classical group separately for TLS 1.3.
 #[test]
 fn test_server_selects_classical_component_without_retry() {
-    for (hybrid, classical, expected) in [
-        (X25519MLKEM768, X25519, NamedGroup::X25519),
-        (SECP256R1MLKEM768, SECP256R1, NamedGroup::secp256r1),
+    for (hybrid, classical) in [
+        #[cfg(feature = "x25519")]
+        (NamedGroup::X25519MLKEM768, NamedGroup::X25519),
+        (NamedGroup::secp256r1MLKEM768, NamedGroup::secp256r1),
     ] {
-        let (client, server) = handshake(vec![hybrid, classical], vec![classical]);
-
-        for conn in [&client, &server] {
-            assert_eq!(
-                conn.negotiated_key_exchange_group().map(|g| g.name()),
-                Some(expected)
-            );
-        }
-        assert_eq!(
-            client.handshake_kind(),
-            Some(HandshakeKind::Full),
-            "selecting the classical component must not cost a HelloRetryRequest"
+        check_handshake(
+            &[hybrid, classical],
+            &[classical],
+            classical,
+            HandshakeKind::Full,
         );
     }
 }
@@ -195,30 +306,19 @@ fn test_server_selects_classical_component_without_retry() {
 /// support. The client has to re-offer, and the hybrid group must survive that path.
 #[test]
 fn test_hello_retry_request() {
-    // The client sends a share only for its first group, so a SECP384R1-only server must retry.
-    let (client, server) = handshake(vec![X25519MLKEM768, SECP384R1], vec![SECP384R1]);
-
-    for conn in [&client, &server] {
-        assert_eq!(
-            conn.negotiated_key_exchange_group().map(|g| g.name()),
-            Some(NamedGroup::secp384r1)
+    let p384 = NamedGroup::secp384r1;
+    for hybrid in [NamedGroup::X25519MLKEM768, NamedGroup::secp256r1MLKEM768] {
+        check_handshake(
+            &[hybrid, p384],
+            &[p384],
+            p384,
+            HandshakeKind::FullWithHelloRetryRequest,
         );
-    }
-    assert_eq!(
-        client.handshake_kind(),
-        Some(HandshakeKind::FullWithHelloRetryRequest)
-    );
-
-    // The reverse direction: a hybrid-only server retries a classical-first client's share.
-    let (client, server) = handshake(vec![SECP384R1, X25519MLKEM768], vec![X25519MLKEM768]);
-    for conn in [&client, &server] {
-        assert_eq!(
-            conn.negotiated_key_exchange_group().map(|g| g.name()),
-            Some(NamedGroup::X25519MLKEM768)
-        );
-        assert_eq!(
-            conn.handshake_kind(),
-            Some(HandshakeKind::FullWithHelloRetryRequest)
+        check_handshake(
+            &[p384, hybrid],
+            &[hybrid],
+            hybrid,
+            HandshakeKind::FullWithHelloRetryRequest,
         );
     }
 }
