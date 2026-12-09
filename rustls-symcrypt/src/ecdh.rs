@@ -167,7 +167,10 @@ impl ActiveKeyExchange for KeyExchange {
     }
 }
 
-fn normalize_x25519_peer_key(mut key: [u8; X25519_PUBLIC_KEY_LEN]) -> [u8; X25519_PUBLIC_KEY_LEN] {
+fn normalize_x25519_peer_key(
+    peer_key: &[u8; X25519_PUBLIC_KEY_LEN],
+) -> [u8; X25519_PUBLIC_KEY_LEN] {
+    let mut key = *peer_key;
     // RFC 7748 section 5 requires masking bit 255 and accepting the 19 noncanonical field
     // encodings by reducing them modulo 2^255 - 19 before passing them to SymCrypt.
     key[31] &= 0x7f;
@@ -215,7 +218,7 @@ mod test {
             noncanonical[0] = low_byte;
             noncanonical[31] = 0x7f;
 
-            let normalized = normalize_x25519_peer_key(noncanonical);
+            let normalized = normalize_x25519_peer_key(&noncanonical);
             assert_eq!(normalized[0], expected);
             assert!(normalized[1..].iter().all(|byte| *byte == 0));
         }
