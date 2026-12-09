@@ -6,6 +6,7 @@ use rustls::ServerConfig;
 
 use rustls_symcrypt::{
     custom_symcrypt_provider, SECP256R1, TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384,
+    X25519MLKEM768,
 };
 
 use std::fs::File;
@@ -51,7 +52,7 @@ fn main() {
 
     // Set what cipher suites are going to be accepted by the server.
     let cipher_suites = vec![TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384];
-    let kx_group = vec![SECP256R1];
+    let kx_group = vec![X25519MLKEM768, SECP256R1];
 
     // Set up custom server config.
     let server_config = ServerConfig::builder_with_provider(Arc::new(custom_symcrypt_provider(

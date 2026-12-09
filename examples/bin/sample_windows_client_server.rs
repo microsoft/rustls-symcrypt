@@ -2,7 +2,7 @@
 // It uses rustls-platform-verifier to utilize your machine's certificate validation for TLS communication.
 // Both the client and server retrieve certificates from the "CurrentUser" "my" store.
 // Please install rustls-client.pfx and rustls-server.pfx into "CurrentUser" "my" store if you want to test it. The password is "changeit"
-// Usage: cargo run --bin sample_client_server
+// Usage: cargo run --bin sample_windows_client_server
 //  The reference for this program is https://github.com/rustls/rustls-cng/blob/dev/tests/test_client_server.rs
 
 // if not windows, disable dead code and unused imports
@@ -125,6 +125,7 @@ mod server {
         store::{CertStore, CertStoreType},
     };
     use rustls_pki_types::CertificateDer;
+    use rustls_symcrypt::default_symcrypt_provider;
 
     #[derive(Debug)]
     pub struct CachedServerCertResolver(Arc<CertifiedKey>);
@@ -186,9 +187,11 @@ mod server {
         let hex_thumbprint = "04d6b562162923555c39d64cc6e5220fa0a7cf5a5a7720e6f3a8a34f976dc9e8";
         let (chain, signing_key) = get_chain(hex_thumbprint)?;
         // Build the server configuration
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CachedServerCertResolver::new(chain, signing_key)));
+        let server_config =
+            ServerConfig::builder_with_provider(Arc::new(default_symcrypt_provider()))
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(CachedServerCertResolver::new(chain, signing_key)));
 
         let server = TcpListener::bind("127.0.0.1:0")?;
         let _ = sender.send(server.local_addr()?.port());
