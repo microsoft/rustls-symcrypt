@@ -230,6 +230,26 @@ mod test {
     }
 
     #[test]
+    fn noncanonical_encapsulation_key_is_a_peer_error() {
+        let mut key = vec![0; MlKemParams::MlKem768.encapsulation_key_len()];
+        // The first 12-bit coefficient equals the modulus; it must be strictly smaller.
+        key[..2].copy_from_slice(&3329u16.to_le_bytes());
+        assert_eq!(
+            MLKEM768.start_and_complete(&key).err().unwrap(),
+            INVALID_KEY_SHARE
+        );
+    }
+
+    #[test]
+    fn corrupt_ciphertext_of_correct_length_yields_a_different_secret() {
+        let client = MLKEM768.start().unwrap();
+        let mut server = MLKEM768.start_and_complete(client.pub_key()).unwrap();
+        server.pub_key[0] ^= 1;
+        let secret = client.complete(&server.pub_key).unwrap();
+        assert_ne!(secret.secret_bytes(), server.secret.secret_bytes());
+    }
+
+    #[test]
     fn standalone_groups_are_tls13_only() {
         for group in [MLKEM512, MLKEM768, MLKEM1024] {
             assert!(group.usable_for_version(ProtocolVersion::TLSv1_3));

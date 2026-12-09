@@ -127,6 +127,8 @@ impl SupportedKxGroup for Hybrid {
     }
 
     fn fips(&self) -> bool {
+        // Follow rustls's interpretation of SP 800-56C Rev. 2: in Z || T, Z must be an
+        // approved shared secret. T is an additional contribution, so only the first group is checked.
         match self.layout.post_quantum_first {
             true => self.post_quantum.fips(),
             false => self.classical.fips(),

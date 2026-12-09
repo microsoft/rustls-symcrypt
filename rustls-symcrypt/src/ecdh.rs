@@ -114,10 +114,7 @@ impl SupportedKxGroup for KxGroup {
 /// `group()` will return the [`NamedGroup`] of the [`KeyExchange`]
 impl ActiveKeyExchange for KeyExchange {
     fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
-        if peer_pub_key.len() != self.pub_key.len() {
-            return Err(INVALID_KEY_SHARE);
-        }
-        let mut normalized_x25519_key = [0u8; X25519_PUBLIC_KEY_LEN];
+        let normalized_x25519_key;
         let new_peer_pub_key = match self.curve_type {
             CurveType::NistP256 | CurveType::NistP384 | CurveType::NistP521 => {
                 // If curve type is NistP256 or NistP384 or NistP521 remove the first byte
@@ -131,7 +128,7 @@ impl ActiveKeyExchange for KeyExchange {
                 // Have to remove the legacy_form 0x04. Rustls does not do this for us, and SymCrypt
                 // only expects the X and Y coordinates.
 
-                if peer_pub_key.starts_with(&[0x04]) {
+                if peer_pub_key.len() == self.pub_key.len() && peer_pub_key.starts_with(&[0x04]) {
                     &peer_pub_key[1..] // Return a slice starting from the second byte
                 } else {
                     return Err(INVALID_KEY_SHARE);
@@ -139,7 +136,10 @@ impl ActiveKeyExchange for KeyExchange {
             }
 
             CurveType::Curve25519 => {
-                normalize_x25519_peer_key(peer_pub_key, &mut normalized_x25519_key)
+                normalized_x25519_key = normalize_x25519_peer_key(
+                    peer_pub_key.try_into().map_err(|_| INVALID_KEY_SHARE)?,
+                );
+                &normalized_x25519_key[..]
             }
         };
 
@@ -167,28 +167,16 @@ impl ActiveKeyExchange for KeyExchange {
     }
 }
 
-fn normalize_x25519_peer_key<'a>(
-    peer_pub_key: &'a [u8],
-    normalized: &'a mut [u8; X25519_PUBLIC_KEY_LEN],
-) -> &'a [u8] {
-    if peer_pub_key.len() != X25519_PUBLIC_KEY_LEN {
-        return peer_pub_key;
-    }
-
-    normalized.copy_from_slice(peer_pub_key);
-
+fn normalize_x25519_peer_key(mut key: [u8; X25519_PUBLIC_KEY_LEN]) -> [u8; X25519_PUBLIC_KEY_LEN] {
     // RFC 7748 section 5 requires masking bit 255 and accepting the 19 noncanonical field
     // encodings by reducing them modulo 2^255 - 19 before passing them to SymCrypt.
-    normalized[31] &= 0x7f;
-    if normalized[31] == 0x7f
-        && normalized[1..31].iter().all(|byte| *byte == 0xff)
-        && normalized[0] >= 0xed
-    {
-        normalized[0] -= 0xed;
-        normalized[1..].fill(0);
+    key[31] &= 0x7f;
+    if key[31] == 0x7f && key[1..31].iter().all(|byte| *byte == 0xff) && key[0] >= 0xed {
+        key[0] -= 0xed;
+        key[1..].fill(0);
     }
 
-    normalized
+    key
 }
 
 #[cfg(test)]
@@ -222,16 +210,39 @@ mod test {
 
     #[test]
     fn test_x25519_reduces_noncanonical_coordinates() {
-        let mut scratch = [0u8; X25519_PUBLIC_KEY_LEN];
-
         for (low_byte, expected) in [(0xed, 0), (0xf6, 9), (0xff, 18)] {
             let mut noncanonical = [0xff; X25519_PUBLIC_KEY_LEN];
             noncanonical[0] = low_byte;
             noncanonical[31] = 0x7f;
 
-            let normalized = normalize_x25519_peer_key(&noncanonical, &mut scratch);
+            let normalized = normalize_x25519_peer_key(noncanonical);
             assert_eq!(normalized[0], expected);
             assert!(normalized[1..].iter().all(|byte| *byte == 0));
+        }
+    }
+
+    #[test]
+    fn test_x25519_noncanonical_peer_shares() {
+        let mut share = [0xff; X25519_PUBLIC_KEY_LEN];
+        share[31] = 0x7f;
+        share[0] = 0xf6; // p + 9 encodes the base point, so agreement yields our own public key.
+        let exchange = X25519.start_and_complete(&share).unwrap();
+        assert_eq!(exchange.secret.secret_bytes(), exchange.pub_key.as_slice());
+
+        share[0] = 0xee; // p + 1 encodes the low-order point with u = 1.
+        assert_eq!(
+            X25519.start_and_complete(&share).err().unwrap(),
+            INVALID_KEY_SHARE
+        );
+    }
+
+    #[test]
+    fn test_x25519_rejects_wrong_length() {
+        for len in [X25519_PUBLIC_KEY_LEN - 1, X25519_PUBLIC_KEY_LEN + 1] {
+            assert_eq!(
+                X25519.start_and_complete(&vec![9; len]).err().unwrap(),
+                INVALID_KEY_SHARE
+            );
         }
     }
 }
