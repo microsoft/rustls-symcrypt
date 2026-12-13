@@ -52,10 +52,21 @@ jobs:
           if ((Get-FileHash symcrypt.zip -Algorithm SHA256).Hash -ne "${{ matrix.symcrypt_sha256 }}") {
             throw "SymCrypt archive checksum mismatch"
           }
-          New-Item -ItemType Directory -Force -Path symcrypt
-          Expand-Archive -Path symcrypt.zip -DestinationPath symcrypt
-          echo "$env:GITHUB_WORKSPACE\symcrypt\dll" >> $env:GITHUB_PATH
-          echo "SYMCRYPT_LIB_PATH=$env:GITHUB_WORKSPACE\symcrypt\dll" >> $env:GITHUB_ENV
+          # Remove this DLL staging workaround once the hosted Windows runners ship symcrypt.dll 103.13.0 or a newer 103.x release.
+          $nativeDir = Join-Path $env:GITHUB_WORKSPACE "target\$env:CARGO_BUILD_TARGET\symcrypt"
+          Expand-Archive -Path symcrypt.zip -DestinationPath $nativeDir -Force
+          "$nativeDir\dll" >> $env:GITHUB_PATH
+          "SYMCRYPT_LIB_PATH=$nativeDir\dll" >> $env:GITHUB_ENV
+          # Cargo and rustdoc emit tests in different directories. Run each beside the pinned DLL.
+          @'
+          [target.${{ matrix.target }}]
+          runner = ['pwsh', '-NoProfile', '-CommandWithArgs', '''
+          param($exe)
+          $app = Join-Path $env:SYMCRYPT_LIB_PATH "$([guid]::NewGuid()).exe"
+          Copy-Item -LiteralPath $exe -Destination $app -ErrorAction Stop
+          try { & $app @args; exit $LASTEXITCODE } finally { Remove-Item -LiteralPath $app }
+          ''']
+          '@ | Add-Content -LiteralPath .cargo\config.toml
           echo "OPENSSL_EXE=$env:ProgramFiles\OpenSSL\bin\openssl.exe" >> $env:GITHUB_ENV
 
     - name: Debug build
