@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 rustls-symcrypt = {path = "../rustls-symcrypt"}
-rustls = { version = "0.23.37", default-features = false, features = ["tls12", "std", "custom-provider"]}
+rustls = { version = "0.23.48", default-features = false, features = ["tls12", "std", "custom-provider"]}
 webpki-roots = "1.0.6"
 webpki = {package = "rustls-webpki", default-features = false, version = "0.103.10", features = ["alloc"]}
 rustls-pemfile = "2.2.0"

@@ -3,11 +3,15 @@ use rustls::crypto::{ActiveKeyExchange, SharedSecret, SupportedKxGroup};
 use rustls::{Error, NamedGroup};
 
 use symcrypt::ecc::{CurveType, EcKey, EcKeyUsage};
+use symcrypt::errors::SymCryptError;
+
+use crate::INVALID_KEY_SHARE;
+
+const X25519_PUBLIC_KEY_LEN: usize = 32;
 
 /// KxGroup is a struct that easily ties `rustls::NamedGroup` to the `symcrypt_sys::ecurve::CurveType`.
 ///
 /// This outlines the supported key exchange groups that are exposed by Rustls and implemented by SymCrypt.
-/// Currently the only supported key exchange groups are `X25519`, `NistP38`, and `Nist256`.
 #[derive(Debug)]
 pub struct KxGroup {
     name: NamedGroup,
@@ -30,22 +34,8 @@ pub struct KeyExchange {
     pub_key: Vec<u8>,
 }
 
-/// All supported KeyExchange groups.
-/// ```ignore
-/// SECP384R1
-/// SECP256R1
-/// X25519 // Enabled with the `x25519` feature
-/// ```
-pub const ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
-    SECP384R1,
-    SECP256R1,
-    #[cfg(feature = "x25519")]
-    X25519,
-];
-
 // Since the type trait size cannot be determined at compile time, we must use trait objects, hence the `&dyn SupportedKxGroup`
 // annotation. Similarly, `KxGroup` must then also be taken as a reference.
-#[cfg(feature = "x25519")]
 pub const X25519: &dyn SupportedKxGroup = &KxGroup {
     name: NamedGroup::X25519,
     curve_type: CurveType::Curve25519,
@@ -59,6 +49,12 @@ pub const SECP256R1: &dyn SupportedKxGroup = &KxGroup {
 pub const SECP384R1: &dyn SupportedKxGroup = &KxGroup {
     name: NamedGroup::secp384r1,
     curve_type: CurveType::NistP384,
+};
+
+/// Classical ECDH on the NIST P-521 curve; available for explicit selection.
+pub const SECP521R1: &dyn SupportedKxGroup = &KxGroup {
+    name: NamedGroup::secp521r1,
+    curve_type: CurveType::NistP521,
 };
 
 /// Impl for the trait SupportedKxGroup
@@ -85,19 +81,12 @@ impl SupportedKxGroup for KxGroup {
         // and Rustls expects the crypto library to append the 0x04.
         // X25519 does not have the legacy form requirement.
         match ec_key.get_curve_type() {
-            CurveType::NistP256 | CurveType::NistP384 => {
+            CurveType::NistP256 | CurveType::NistP384 | CurveType::NistP521 => {
                 pub_key.insert(0, 0x04); // Prepend legacy byte to public key
             }
 
             CurveType::Curve25519 => {
                 // Curve25519 curve does not require public key prepending
-            }
-
-            // Not possible to reach this branch since NistP521 struct is not implemented for key exchange
-            CurveType::NistP521 => {
-                return Err(Error::General(
-                    "NistP521 is not supported for key exchange".to_string(),
-                ));
             }
         }
 
@@ -118,15 +107,16 @@ impl SupportedKxGroup for KxGroup {
 ///
 /// `complete()` takes in a `peer_pub_key` and creates a secondary [`EcDh`] struct in order to generate the secret agreement.
 ///
-/// Errors from SymCrypt will be propagated back to the user as a `rustls::Error::GeneralError`.
+/// Malformed peer shares return `PeerMisbehaved::InvalidKeyShare`; local failures remain errors from SymCrypt.
 ///
 /// `pub_key()` will return a ref to the `Vec<u8>` that holds the public key.
 ///
 /// `group()` will return the [`NamedGroup`] of the [`KeyExchange`]
 impl ActiveKeyExchange for KeyExchange {
     fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
+        let normalized_x25519_key;
         let new_peer_pub_key = match self.curve_type {
-            CurveType::NistP256 | CurveType::NistP384 => {
+            CurveType::NistP256 | CurveType::NistP384 | CurveType::NistP521 => {
                 // If curve type is NistP256 or NistP384 or NistP521 remove the first byte
                 // Based on RFC 8446 https://www.rfc-editor.org/rfc/rfc8446#section-4.2.8.2.
                 // struct {
@@ -138,48 +128,34 @@ impl ActiveKeyExchange for KeyExchange {
                 // Have to remove the legacy_form 0x04. Rustls does not do this for us, and SymCrypt
                 // only expects the X and Y coordinates.
 
-                if peer_pub_key.starts_with(&[0x04]) {
+                if peer_pub_key.len() == self.pub_key.len() && peer_pub_key.starts_with(&[0x04]) {
                     &peer_pub_key[1..] // Return a slice starting from the second byte
                 } else {
-                    return Err(Error::General("Invalid public key".to_string()));
+                    return Err(INVALID_KEY_SHARE);
                 }
             }
 
             CurveType::Curve25519 => {
-                // Do not remove first byte for Curve22519, since Curve25519 only has the x and y coordinates.
-                peer_pub_key
-            }
-
-            CurveType::NistP521 => {
-                return Err(Error::General(
-                    "NistP521 is not supported for key exchange".to_string(),
-                ));
-            }
-        };
-
-        let peer_ecdh =
-            match EcKey::set_public_key(self.curve_type, new_peer_pub_key, EcKeyUsage::EcDh) {
-                Ok(peer_ecdh) => peer_ecdh,
-                Err(symcrypt_error) => {
-                    let custom_error_message = format!(
-                        "SymCryptError: {}",
-                        symcrypt_error // Using general error to propagate the SymCrypt error back to the caller
-                    );
-                    return Err(Error::General(custom_error_message));
-                }
-            };
-
-        let secret_agreement = match EcKey::ecdh_secret_agreement(&self.state, peer_ecdh) {
-            Ok(secret_agreement) => secret_agreement,
-            Err(symcrypt_error) => {
-                let custom_error_message = format!(
-                    "SymCryptError: {}",
-                    symcrypt_error // Using general error to propagate the SymCrypt error back to the caller
+                normalized_x25519_key = normalize_x25519_peer_key(
+                    peer_pub_key.try_into().map_err(|_| INVALID_KEY_SHARE)?,
                 );
-                return Err(Error::General(custom_error_message));
+                &normalized_x25519_key[..]
             }
         };
-        Ok(SharedSecret::from(secret_agreement.as_slice()))
+
+        let peer_ecdh = EcKey::set_public_key(self.curve_type, new_peer_pub_key, EcKeyUsage::EcDh)
+            .map_err(|error| match error {
+                SymCryptError::InvalidArgument => INVALID_KEY_SHARE,
+                error => Error::General(format!("SymCrypt public key import failed: {error}")),
+            })?;
+        self.state
+            .ecdh_secret_agreement(peer_ecdh)
+            .map(SharedSecret::from)
+            .map_err(|error| match error {
+                // SymCrypt rejects an identity result rather than returning a shared secret.
+                SymCryptError::InvalidBlob => INVALID_KEY_SHARE,
+                error => Error::General(format!("SymCrypt ECDH failed: {error}")),
+            })
     }
 
     fn pub_key(&self) -> &[u8] {
@@ -188,5 +164,88 @@ impl ActiveKeyExchange for KeyExchange {
 
     fn group(&self) -> NamedGroup {
         self.name
+    }
+}
+
+fn normalize_x25519_peer_key(
+    peer_key: &[u8; X25519_PUBLIC_KEY_LEN],
+) -> [u8; X25519_PUBLIC_KEY_LEN] {
+    let mut key = *peer_key;
+    // RFC 7748 section 5 requires masking bit 255 and accepting the 19 noncanonical field
+    // encodings by reducing them modulo 2^255 - 19 before passing them to SymCrypt.
+    key[31] &= 0x7f;
+    if key[31] == 0x7f && key[1..31].iter().all(|byte| *byte == 0xff) && key[0] >= 0xed {
+        key[0] -= 0xed;
+        key[1..].fill(0);
+    }
+
+    key
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn p521_rejects_non_uncompressed_point() {
+        let mut share = SECP521R1.start().unwrap().pub_key().to_vec();
+        assert_eq!(share.len(), 133);
+        share[0] = 0x02;
+        assert_eq!(
+            SECP521R1.start_and_complete(&share).err().unwrap(),
+            INVALID_KEY_SHARE
+        );
+    }
+
+    #[test]
+    fn test_x25519_masks_high_bit() {
+        let client = X25519.start().unwrap();
+        let client_pub_key = client.pub_key().to_vec();
+        let server = X25519.start().unwrap();
+        let mut server_pub_key = server.pub_key().to_vec();
+        server_pub_key[31] |= 0x80;
+
+        let client_secret = client.complete(&server_pub_key).unwrap();
+        let server_secret = server.complete(&client_pub_key).unwrap();
+
+        assert_eq!(client_secret.secret_bytes(), server_secret.secret_bytes());
+    }
+
+    #[test]
+    fn test_x25519_reduces_noncanonical_coordinates() {
+        for (low_byte, expected) in [(0xed, 0), (0xf6, 9), (0xff, 18)] {
+            let mut noncanonical = [0xff; X25519_PUBLIC_KEY_LEN];
+            noncanonical[0] = low_byte;
+            noncanonical[31] = 0x7f;
+
+            let normalized = normalize_x25519_peer_key(&noncanonical);
+            assert_eq!(normalized[0], expected);
+            assert!(normalized[1..].iter().all(|byte| *byte == 0));
+        }
+    }
+
+    #[test]
+    fn test_x25519_noncanonical_peer_shares() {
+        let mut share = [0xff; X25519_PUBLIC_KEY_LEN];
+        share[31] = 0x7f;
+        share[0] = 0xf6; // p + 9 encodes the base point, so agreement yields our own public key.
+        let exchange = X25519.start_and_complete(&share).unwrap();
+        assert_eq!(exchange.secret.secret_bytes(), exchange.pub_key.as_slice());
+
+        share[0] = 0xee; // p + 1 encodes the low-order point with u = 1.
+        assert_eq!(
+            X25519.start_and_complete(&share).err().unwrap(),
+            INVALID_KEY_SHARE
+        );
+    }
+
+    #[test]
+    fn test_x25519_rejects_wrong_length() {
+        for len in [X25519_PUBLIC_KEY_LEN - 1, X25519_PUBLIC_KEY_LEN + 1] {
+            assert_eq!(
+                X25519.start_and_complete(&vec![9; len]).err().unwrap(),
+                INVALID_KEY_SHARE
+            );
+        }
     }
 }

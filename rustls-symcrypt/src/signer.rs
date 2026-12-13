@@ -1,7 +1,6 @@
 use rustls::crypto::KeyProvider;
 use rustls::pki_types::PrivateKeyDer;
-use rustls::sign::Signer;
-use rustls::sign::SigningKey;
+use rustls::sign::{Signer, SigningKey};
 use rustls::Error;
 use rustls::{SignatureAlgorithm, SignatureScheme};
 use symcrypt::{
@@ -10,44 +9,52 @@ use symcrypt::{
     rsa::{RsaKey, RsaKeyUsage},
 };
 
+use const_oid::db::rfc5912;
 use der::Decode;
 use pkcs1::der::{Decode as _, Encode};
 use pkcs1::RsaPrivateKey;
 use pkcs1::RsaPublicKey as ECSignatureData;
 use pkcs1::UintRef;
-use pkcs8::PrivateKeyInfo;
-use sec1::EcPrivateKey;
+use pkcs8::{ObjectIdentifier, PrivateKeyInfo};
+use sec1::{EcParameters, EcPrivateKey};
 use std::fmt::Debug;
 use std::sync::Arc;
 use symcrypt::hash::{SHA256_RESULT_SIZE, SHA384_RESULT_SIZE, SHA512_RESULT_SIZE};
 
-pub fn any_supported_type(der: &PrivateKeyDer<'_>) -> Result<Arc<dyn SigningKey>, Error> {
-    if let Ok(rsa) = RsaSigningKey::new(der) {
-        return Ok(Arc::new(rsa));
-    }
-
-    if let Ok(ecdsa) = any_ecdsa_type(der) {
-        return Ok(ecdsa);
-    }
-
-    Err(Error::General(
-        "failed to parse private key as RSA or ECDSA".into(),
-    ))
-}
-
-pub fn any_ecdsa_type(der: &PrivateKeyDer<'_>) -> Result<Arc<dyn SigningKey>, Error> {
-    if let Ok(ecdsa_p256) = EcdsaSigningKey::new(der, SignatureScheme::ECDSA_NISTP256_SHA256) {
-        Ok(Arc::new(ecdsa_p256))
-    } else if let Ok(ecdsa_p384) = EcdsaSigningKey::new(der, SignatureScheme::ECDSA_NISTP384_SHA384)
-    {
-        Ok(Arc::new(ecdsa_p384))
-    } else if let Ok(ecdsa_p521) = EcdsaSigningKey::new(der, SignatureScheme::ECDSA_NISTP521_SHA512)
-    {
-        Ok(Arc::new(ecdsa_p521))
-    } else {
-        Err(Error::General(
-            "failed to parse ECDSA private key as PKCS#8 or SEC1".into(),
-        ))
+fn any_supported_type(der: &PrivateKeyDer<'_>) -> Result<Arc<dyn SigningKey>, Error> {
+    match der {
+        PrivateKeyDer::Pkcs1(key) => {
+            Ok(Arc::new(RsaSigningKey::from_pkcs1(key.secret_pkcs1_der())?))
+        }
+        PrivateKeyDer::Sec1(key) => Ok(Arc::new(EcdsaSigningKey::from_sec1(
+            key.secret_sec1_der(),
+            None,
+        )?)),
+        PrivateKeyDer::Pkcs8(key) => {
+            let info = PrivateKeyInfo::from_der(key.secret_pkcs8_der())
+                .map_err(|e| Error::General(format!("Invalid PKCS#8 private key: {e}")))?;
+            let alg = info.algorithm;
+            if alg.oid == rfc5912::RSA_ENCRYPTION {
+                if alg.parameters.is_some_and(|p| !p.is_null()) {
+                    return Err(Error::General("Unexpected rsaEncryption parameters".into()));
+                }
+                Ok(Arc::new(RsaSigningKey::from_pkcs1(info.private_key)?))
+            } else if alg.oid == rfc5912::ID_EC_PUBLIC_KEY {
+                let curve = alg.parameters_oid().map_err(|_| {
+                    Error::General("Expected a named curve for a PKCS#8 EC signing key".into())
+                })?;
+                Ok(Arc::new(EcdsaSigningKey::from_sec1(
+                    info.private_key,
+                    Some(curve),
+                )?))
+            } else {
+                Err(Error::General(format!(
+                    "Unsupported PKCS#8 signing algorithm: {}",
+                    alg.oid
+                )))
+            }
+        }
+        _ => Err(Error::General("Unsupported signing key format".into())),
     }
 }
 
@@ -66,52 +73,17 @@ static ALL_RSA_SCHEMES: &[SignatureScheme] = &[
 ];
 
 impl RsaSigningKey {
-    pub fn new(der: &PrivateKeyDer<'_>) -> Result<Self, Error> {
-        let key = match der {
-            PrivateKeyDer::Pkcs1(pkcs1) => {
-                // Get the DER-encoded private key blob
-                let private_key_blob = pkcs1.secret_pkcs1_der(); // returns &[u8] that is DER encoded
-
-                // Parse the DER-encoded RSA private key
-                let private_key = RsaPrivateKey::from_der(private_key_blob)
-                    .map_err(|_| Error::General("Failed to parse PKCS#1 DER".into()))?;
-
-                // Extract the components and set the key pair
-                RsaKey::set_key_pair(
-                    private_key.modulus.as_bytes(),
-                    private_key.public_exponent.as_bytes(),
-                    private_key.prime1.as_bytes(),
-                    private_key.prime2.as_bytes(),
-                    RsaKeyUsage::Sign,
-                )
-                .map_err(|_| Error::General("Failed to set RsaKey from PKCS#1".into()))?
-            }
-
-            PrivateKeyDer::Pkcs8(pkcs8) => {
-                let private_key_blob = pkcs8.secret_pkcs8_der(); // DER-encoded &[u8]
-
-                // Parse the DER-encoded private key
-                let private_key_info = PrivateKeyInfo::from_der(private_key_blob)
-                    .map_err(|_| Error::General("Failed to parse PKCS#8 DER".into()))?;
-                let private_key = RsaPrivateKey::from_der(private_key_info.private_key)
-                    .map_err(|_| Error::General("Failed to parse PKCS#8 DER".into()))?;
-
-                // Extract the components and set the key pair
-                RsaKey::set_key_pair(
-                    private_key.modulus.as_bytes(),
-                    private_key.public_exponent.as_bytes(),
-                    private_key.prime1.as_bytes(),
-                    private_key.prime2.as_bytes(),
-                    RsaKeyUsage::Sign,
-                )
-                .map_err(|_| Error::General("Failed to set RsaKey from PKCS#8".into()))?
-            }
-            _ => {
-                return Err(Error::General(
-                    "Failed to parse RSA private key as either PKCS#1 or PKCS#8".into(),
-                ));
-            }
-        };
+    fn from_pkcs1(der: &[u8]) -> Result<Self, Error> {
+        let private_key = RsaPrivateKey::from_der(der)
+            .map_err(|e| Error::General(format!("Invalid PKCS#1 RSA private key: {e}")))?;
+        let key = RsaKey::set_key_pair(
+            private_key.modulus.as_bytes(),
+            private_key.public_exponent.as_bytes(),
+            private_key.prime1.as_bytes(),
+            private_key.prime2.as_bytes(),
+            RsaKeyUsage::Sign,
+        )
+        .map_err(|e| Error::General(format!("Failed to import RSA private key: {e}")))?;
 
         Ok(Self { key: Arc::new(key) })
     }
@@ -213,61 +185,41 @@ pub struct EcdsaSigningKey {
 }
 
 impl EcdsaSigningKey {
-    /// Creates a new `ECDSASigningKey` from DER encoding in either PKCS#8 or SEC1
-    /// format, ensuring compatibility with the specified signature scheme.
-    fn new(der: &PrivateKeyDer<'_>, scheme: SignatureScheme) -> Result<Self, Error> {
-        // Map the signature scheme to rust-symcrypt's CurveType
-        let curve_type = match scheme {
-            SignatureScheme::ECDSA_NISTP256_SHA256 => CurveType::NistP256,
-            SignatureScheme::ECDSA_NISTP384_SHA384 => CurveType::NistP384,
-            SignatureScheme::ECDSA_NISTP521_SHA512 => CurveType::NistP521,
-            _ => return Err(Error::General("Unsupported signature scheme".into())),
+    fn from_sec1(der: &[u8], pkcs8_curve: Option<ObjectIdentifier>) -> Result<Self, Error> {
+        let private_key = EcPrivateKey::from_der(der)
+            .map_err(|e| Error::General(format!("Invalid SEC1 EC private key: {e}")))?;
+        // The supported curves have distinct scalar widths. Only standalone SEC1 keys
+        // may omit the curve entirely; every supplied identifier must agree.
+        let (oid, curve_type, scheme) = match private_key.private_key.len() {
+            32 => (
+                rfc5912::SECP_256_R_1,
+                CurveType::NistP256,
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+            ),
+            48 => (
+                rfc5912::SECP_384_R_1,
+                CurveType::NistP384,
+                SignatureScheme::ECDSA_NISTP384_SHA384,
+            ),
+            66 => (
+                rfc5912::SECP_521_R_1,
+                CurveType::NistP521,
+                SignatureScheme::ECDSA_NISTP521_SHA512,
+            ),
+            _ => return Err(Error::General("Unsupported EC private key length".into())),
         };
+        if pkcs8_curve.is_some_and(|outer| outer != oid)
+            || private_key
+                .parameters
+                .is_some_and(|EcParameters::NamedCurve(inner)| inner.as_bytes() != oid.as_bytes())
+        {
+            return Err(Error::General(
+                "Unsupported or conflicting EC private key curve".into(),
+            ));
+        }
+        let key = EcKey::set_key_pair(curve_type, private_key.private_key, None, EcKeyUsage::EcDsa)
+            .map_err(|e| Error::General(format!("Failed to import EC private key: {e}")))?;
 
-        // Initialize the key based on the DER encoding format
-        let key = match der {
-            PrivateKeyDer::Sec1(sec1) => {
-                // Extract DER-encoded private key blob for SEC1
-                let private_key_blob = sec1.secret_sec1_der();
-
-                // Parse the SEC1 DER-encoded EC private key
-                let private_key = EcPrivateKey::from_der(private_key_blob)
-                    .map_err(|_| Error::General("Failed to parse SEC1 DER".into()))?;
-
-                // Use EcPrivateKey's private_key to set up the ECDSA key
-                EcKey::set_key_pair(curve_type, private_key.private_key, None, EcKeyUsage::EcDsa)
-                    .map_err(|_| Error::General("Failed to set ECDSA key from SEC1".into()))?
-            }
-            PrivateKeyDer::Pkcs8(pkcs8) => {
-                // Extract DER-encoded private key blob for PKCS#8
-                let private_key_blob = pkcs8.secret_pkcs8_der();
-
-                // Parse the DER-encoded private key
-                let private_key_info = match PrivateKeyInfo::from_der(private_key_blob) {
-                    Ok(info) => info,
-                    Err(_) => {
-                        return Err(Error::General(
-                            "Failed to parse private key info from DER".into(),
-                        ))
-                    }
-                };
-
-                // Parse the PKCS#8 DER-encoded EC private key
-                let private_key = EcPrivateKey::from_der(private_key_info.private_key)
-                    .map_err(|_| Error::General("Failed to parse PKCS#8 DER".into()))?;
-
-                // Use EcPrivateKey's private_key to set up the ECDSA key
-                EcKey::set_key_pair(curve_type, private_key.private_key, None, EcKeyUsage::EcDsa)
-                    .map_err(|_| Error::General("Failed to set ECDSA key from PKCS#8".into()))?
-            }
-            _ => {
-                return Err(Error::General(
-                    "Invalid key format: must be PKCS#1 or PKCS#8".into(),
-                ))
-            }
-        };
-
-        // Return the ECDSASigningKey with Arc-wrapped key_pair and scheme
         Ok(Self {
             key: Arc::new(key),
             scheme,
