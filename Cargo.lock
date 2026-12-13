@@ -559,7 +559,8 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "symcrypt"
 version = "0.6.0"
-source = "git+https://github.com/microsoft/rust-symcrypt?rev=7143e4c3bfe4e305b2518681c7752ae3d7b7ddbb#7143e4c3bfe4e305b2518681c7752ae3d7b7ddbb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "891b48402f8ae92e2fd89e0a0d8880a5e41951cda4ba78489d82073a2c5fa75b"
 dependencies = [
  "libc",
  "symcrypt-sys",
@@ -568,7 +569,8 @@ dependencies = [
 [[package]]
 name = "symcrypt-sys"
 version = "0.5.0"
-source = "git+https://github.com/microsoft/rust-symcrypt?rev=7143e4c3bfe4e305b2518681c7752ae3d7b7ddbb#7143e4c3bfe4e305b2518681c7752ae3d7b7ddbb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84adb483ee23d31f4ac57de80b75f23bac2e9828b119974a6938a467d1ade6dd"
 dependencies = [
  "libc",
 ]

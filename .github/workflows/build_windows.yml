@@ -18,10 +18,12 @@ jobs:
         include:
         - target: x86_64-pc-windows-msvc
           os: windows-latest
-          symcrypt: "https://github.com/microsoft/SymCrypt/releases/download/v103.8.0/symcrypt-windows-amd64-release-103.8.0-53be637d.zip"
+          symcrypt: "https://github.com/microsoft/SymCrypt/releases/download/v103.13.0/symcrypt-windows-amd64-release-103.13.0-286762b7.zip"
+          symcrypt_sha256: "90ea7631331d23a43e0abc7f7af89b44bda67cfa183a70a8b76d988d9d3036b8"
         - target: aarch64-pc-windows-msvc
           os: windows-11-arm
-          symcrypt: "https://github.com/microsoft/SymCrypt/releases/download/v103.8.0/symcrypt-windows-arm64-release-103.8.0-53be637d.zip"
+          symcrypt: "https://github.com/microsoft/SymCrypt/releases/download/v103.13.0/symcrypt-windows-arm64-release-103.13.0-286762b7.zip"
+          symcrypt_sha256: "57e0f769c9d9effdba98010997e470de90914eb81e1a99881e0fc7f61d31f5c0"
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.target }}    
     env:
@@ -47,6 +49,9 @@ jobs:
       shell: pwsh
       run: |
           Invoke-WebRequest -Uri ${{ matrix.symcrypt }} -OutFile symcrypt.zip
+          if ((Get-FileHash symcrypt.zip -Algorithm SHA256).Hash -ne "${{ matrix.symcrypt_sha256 }}") {
+            throw "SymCrypt archive checksum mismatch"
+          }
           New-Item -ItemType Directory -Force -Path symcrypt
           Expand-Archive -Path symcrypt.zip -DestinationPath symcrypt
           echo "$env:GITHUB_WORKSPACE\symcrypt\dll" >> $env:GITHUB_PATH

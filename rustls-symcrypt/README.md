@@ -20,7 +20,7 @@
 
 ## Dependencies
 
-This provider uses the [`symcrypt` 0.6.0 Rust crate](https://github.com/microsoft/rust-symcrypt) and requires native SymCrypt **103.8.0 or newer** (`symcrypt.dll` on Windows). Upgrade the native library before upgrading the provider.
+This provider uses the [`symcrypt` 0.6.0 Rust crate](https://crates.io/crates/symcrypt/0.6.0) and requires native SymCrypt **103.13.0 or a newer 103.x release** (`symcrypt.dll` on Windows). Upgrade the native library before upgrading the provider.
 Refer to the [rust-symcrypt Quick Start Guide](https://github.com/microsoft/rust-symcrypt/tree/main/rust-symcrypt#quick-start-guide) to download the required binaries.
 
 
